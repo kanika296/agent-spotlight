@@ -342,15 +342,15 @@ export function Spotlight() {
           {showSettings && (
             <div className="px-5 py-4 border-t border-gray-200/80">
               <div className="flex items-center">
-                <KeyRound className="w-5 h-5 text-gray-1000 mr-3" />
+                <KeyRound className="w-5 h-5 text-gray-500 mr-3" />
                 <input
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder="Enter your Gemini API Key"
-                  className="flex-1 text-base text-gray-1000 placeholder-gray-400 bg-gray-1000 rounded-md px-3 py-2 border-none outline-none"
+                  className="flex-1 text-base text-gray-800 placeholder-gray-400 bg-gray-100 rounded-md px-3 py-2 border-none outline-none"
                 />
-                <button onClick={handleSaveApiKey} className="ml-3 px-4 py-2 bg-blue-5000 text-white rounded-md hover:bg-blue-6000">
+                <button onClick={handleSaveApiKey} className="ml-3 px-4 py-2 bg-blue-500 text-white rounded-md hover:bg-blue-600">
                   Save
                 </button>
               </div>
