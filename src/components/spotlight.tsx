@@ -2,10 +2,23 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Search, Settings, KeyRound, Calculator } from 'lucide-react';
+import {
+  Brain,
+  Search,
+  FileSearch,
+  Wand2,
+  Zap,
+  Bot,
+  BookOpen,
+  TestTube,
+  Shield,
+  Server,
+  Settings,
+  KeyRound
+} from "lucide-react";
 import { useDebounce } from "@/hooks/useDebounce";
 import ResultItemComponent from "./ResultItem";
-import { getFileIcon } from '../utils/fileIcons';
+import { AnimatePresence, motion } from "framer-motion";
 
 // --- Type Definitions ---
 
@@ -63,7 +76,22 @@ export function Spotlight() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [mathResult, setMathResult] = useState<string | null>(null);
   const debouncedQuery = useDebounce(query, 300);
-
+  const [isFocused, setIsFocused] = useState(false);
+  const actions = [
+    { icon: Brain, title: "Explain this error" },
+    { icon: Search, title: "Search GitHub" },
+    { icon: FileSearch, title: "Search Documentation" },
+    { icon: Wand2, title: "Generate Fix" },
+    { icon: Zap, title: "Optimize Code" },
+  ];
+  
+  const agents = [
+    { icon: Bot, title: "Debug Agent" },
+    { icon: BookOpen, title: "Documentation Agent" },
+    { icon: TestTube, title: "Testing Agent" },
+    { icon: Shield, title: "Security Agent" },
+    { icon: Server, title: "DevOps Agent" },
+  ];
   useEffect(() => {
     inputRef.current?.focus();
     
@@ -316,8 +344,19 @@ export function Spotlight() {
       <div className="w-[700px] mx-4">
         <div className="bg-white/90 backdrop-blur-xl rounded-2xl shadow-2xl border border-white/20 flex flex-col max-h-[70vh]">
           <form onSubmit={handleSubmit} className="flex-shrink-0">
+            
             <div className="flex items-center px-5 py-4">
               <Search className="w-6 h-6 text-gray-400 mr-4" />
+              {/* <input
+                ref={inputRef}
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="Agentic Spotlight"
+                className="flex-1 text-2xl text-gray-800 placeholder-gray-400 bg-transparent border-none outline-none"
+                disabled={loading}
+              /> */}
               <input
                 ref={inputRef}
                 type="text"
@@ -327,6 +366,10 @@ export function Spotlight() {
                 placeholder="Agentic Spotlight"
                 className="flex-1 text-2xl text-gray-800 placeholder-gray-400 bg-transparent border-none outline-none"
                 disabled={loading}
+                onFocus={() => setIsFocused(true)}
+                onBlur={() => {
+                  setTimeout(() => setIsFocused(false), 150);
+                }}
               />
               <button type="button" onClick={() => setShowSettings(!showSettings)} className="p-2 rounded-full hover:bg-gray-200">
                 <Settings className="w-5 h-5 text-gray-500" />
@@ -338,7 +381,54 @@ export function Spotlight() {
               )}
             </div>
           </form>
+          <AnimatePresence>
+              {isFocused && query.length === 0 && (
+                <motion.div
+                  initial={{ opacity: 0, y: -12, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -12 }}
+                  transition={{ duration: 0.22, ease: "easeOut" }}
+                  className="mt-4 rounded-2xl bg-white/90 backdrop-blur-xl border border-white/20 shadow-xl p-6"
+                >
+                  <div className="grid grid-cols-2 gap-8">
+                    <div>
+                      <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-4">
+                        Suggested Actions
+                      </h3>
+                      {actions.map((action, index) => (
+                        <motion.button
+                          key={index}
+                          whileHover={{ x: 4, backgroundColor: "#F5F5F5" }}
+                          whileTap={{ scale: 0.98 }}
+                          className="flex items-center gap-3 rounded-xl p-3 w-full"
+                        >
+                          <action.icon className="w-5 h-5 text-gray-500" />
+                          <span className="text-sm">{action.title}</span>
+                        </motion.button>
+                      ))}
+                    </div>
 
+                    <div>
+                      <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-4">
+                        Suggested Agents
+                      </h3>
+                      {agents.map((agent, index) => (
+                        <motion.button
+                          key={index}
+                          whileHover={{ x: 4, backgroundColor: "#F5F5F5" }}
+                          whileTap={{ scale: 0.98 }}
+                          className="flex items-center gap-3 rounded-xl p-3 w-full"
+                        >
+                          <agent.icon className="w-5 h-5 text-gray-500" />
+                          <span className="text-sm">{agent.title}</span>
+                        </motion.button>
+                      ))}
+                    </div>
+                  </div>
+                  
+                </motion.div>
+              )}
+            </AnimatePresence>
           {showSettings && (
             <div className="px-5 py-4 border-t border-gray-200/80">
               <div className="flex items-center">
