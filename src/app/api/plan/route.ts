@@ -6,7 +6,29 @@ type AgentName =
   | "Testing Agent"
   | "Security Agent"
   | "Documentation Agent"
-  | "Architecture Agent";
+  | "Architecture Agent"
+  | "Product Management Agent"
+  | "Teams Agent"
+  | "Product Owner Agent"
+  | "Project Manager Agent"
+  | "Designer Agent"
+  | "UX Designer Agent"
+  | "Frontend Developer Agent"
+  | "Backend Developer Agent"
+  | "Full Stack Developer Agent"
+  | "DevOps Engineer Agent"
+  | "QA Engineer Agent"
+  | "Data Analyst Agent"
+  | "Data Engineer Agent"
+  | "Business Analyst Agent"
+  | "Marketing Analyst Agent"
+  | "Sales Analyst Agent"
+  | "Customer Support Agent"
+  | "HR Agent"
+  | "IT Agent"
+  | "Account Manager Agent"
+  | "Finance Manager Agent"
+  | "GitHub Agent";
 
 export type PlanTool =
   | "jira"
@@ -14,9 +36,18 @@ export type PlanTool =
   | "slack"
   | "terminal"
   | "docs"
-  | "generic";
-
-type ResponseKind = "plan_ready" | "needs_context";
+  | "generic"
+  | "product_management"
+  | "teams"
+  | "product_owner"
+  | "project_manager"
+  | "designer"
+  | "ux_designer"
+  | "frontend_developer"
+  | "backend_developer"
+  | "full_stack_developer"
+  | "devops_engineer"
+  | "qa_engineer";
 
 const VALID_AGENTS: AgentName[] = [
   "Debug Agent",
@@ -24,6 +55,16 @@ const VALID_AGENTS: AgentName[] = [
   "Security Agent",
   "Documentation Agent",
   "Architecture Agent",
+  "Teams Agent",
+  "Product Owner Agent",
+  "GitHub Agent",
+  "Designer Agent",
+  "UX Designer Agent",
+  "Frontend Developer Agent",
+  "Backend Developer Agent",
+  "Full Stack Developer Agent",
+  "DevOps Engineer Agent",
+  "GitHub Agent",
 ];
 
 const VALID_TOOLS: PlanTool[] = [
@@ -40,8 +81,13 @@ interface PlanStep {
   tool: PlanTool;
 }
 
+interface AgentAssignment {
+  name: AgentName;
+  description: string;
+}
+
 interface AgentPlan {
-  selectedAgents: AgentName[];
+  selectedAgents: AgentAssignment[];
   title: string;
   summary: string;
   thoughts: string[];
@@ -49,27 +95,31 @@ interface AgentPlan {
 }
 
 interface ContextRequest {
-  selectedAgents: AgentName[];
+  selectedAgents: AgentAssignment[];
   thoughts: string[];
   contextRequest: string;
+  contextQuestions: string[];
 }
 
 type AgentResponse =
   | ({ kind: "plan_ready" } & AgentPlan)
   | ({ kind: "needs_context" } & ContextRequest);
 
-const SCHEMA_DESCRIPTION = `{"kind": "plan_ready" | "needs_context", "selectedAgents": ("Debug Agent" | "Testing Agent" | "Security Agent" | "Documentation Agent" | "Architecture Agent")[], "thoughts": string[], "contextRequest": string, "title": string, "summary": string, "steps": {"title": string, "tool": "jira" | "github" | "slack" | "terminal" | "docs" | "generic"}[]}`;
+const SCHEMA_DESCRIPTION = `{"kind": "plan_ready" | "needs_context", "selectedAgents": {"name": "Debug Agent" | "Testing Agent" | "Security Agent" | "Documentation Agent" | "Architecture Agent", "description": string}[], "thoughts": string[], "contextRequest": string, "contextQuestions": string[], "title": string, "summary": string, "steps": {"title": string, "tool": "jira" | "github" | "slack" | "terminal" | "docs" | "generic"}[]}`;
 
 const PLAN_SYSTEM_PROMPT = `You are a senior software engineering agent embedded in a desktop tool called Agent Spotlight.
 Before taking any action on a user's request, you must identify which specialist agents should be activated, decide whether you have enough context, and only then propose a short execution plan for approval.
 Respond ONLY with strict JSON matching this schema, with no markdown, no code fences, and no extra keys:
 ${SCHEMA_DESCRIPTION}
 Rules:
-- Always set "selectedAgents" to 1-3 agents from this exact list: Debug Agent, Testing Agent, Security Agent, Documentation Agent, Architecture Agent.
-- "thoughts" is 3-5 short first-person reasoning lines describing how you are analyzing the request, written like a live internal monologue (e.g. "Checking which service owns this behavior...").
+- Always set "selectedAgents" to 1-3 objects with keys "name" and "description", REGARDLESS of whether "kind" is "plan_ready" or "needs_context". Never return an empty "selectedAgents" array.
+- "selectedAgents[].name" must be from this exact list: Debug Agent, Testing Agent, Security Agent, Documentation Agent, Architecture Agent.
+- "selectedAgents[].description" must be one short sentence describing what this agent will do for this specific request.
+- Always set "thoughts" to 3-5 short first-person reasoning lines describing how you are analyzing the request, written like a live internal monologue (e.g. "Checking which service owns this behavior..."), REGARDLESS of whether "kind" is "plan_ready" or "needs_context". Never return an empty "thoughts" array.
 - If the request needs visual context from the user's app, screenshot, error UI, browser state, dashboard, or any other on-screen artifact, set "kind" to "needs_context".
-- When "kind" is "needs_context", set "contextRequest" to a single sentence asking the user to provide a snapshot, and set "title" to an empty string, "summary" to an empty string, and "steps" to an empty array.
+- When "kind" is "needs_context", set "contextRequest" to a single sentence asking the user to provide a snapshot, set "contextQuestions" to 1-4 short follow-up questions you need answered before planning, and set "title" to an empty string, "summary" to an empty string, and "steps" to an empty array.
 - When "kind" is "plan_ready", set "contextRequest" to an empty string.
+- When "kind" is "plan_ready", set "contextQuestions" to an empty array.
 - "title" is short (max 8 words). "summary" is 1-2 sentences.
 - "steps" has 3-6 concise, actionable items when "kind" is "plan_ready".
 - For each step, set "tool" to the system it primarily involves: "jira" only if the step creates/updates a tracking ticket or issue, "github" for pull requests/commits/branches, "slack" for notifying a channel or person, "terminal" for running commands/tests/builds, "docs" for writing or updating documentation, otherwise "generic".`;
@@ -80,9 +130,12 @@ Respond ONLY with strict JSON matching this schema, with no markdown, no code fe
 ${SCHEMA_DESCRIPTION}
 Rules:
 - Always set "kind" to "plan_ready" for revisions.
-- Always set "selectedAgents" to 1-3 agents from this exact list: Debug Agent, Testing Agent, Security Agent, Documentation Agent, Architecture Agent.
+- Always set "selectedAgents" to 1-3 objects with keys "name" and "description".
+- "selectedAgents[].name" must be from this exact list: Debug Agent, Testing Agent, Security Agent, Documentation Agent, Architecture Agent.
+- "selectedAgents[].description" must be one short sentence describing what this agent will do for this specific revision.
 - "thoughts" is 3-5 short first-person reasoning lines describing how you are incorporating the feedback, written like a live internal monologue.
 - Set "contextRequest" to an empty string.
+- Set "contextQuestions" to an empty array.
 - "title" is short (max 8 words). "summary" is 1-2 sentences.
 - "steps" has 3-6 concise, actionable items.
 - For each step, set "tool" to the system it primarily involves: "jira" only if the step creates/updates a tracking ticket or issue, "github" for pull requests/commits/branches, "slack" for notifying a channel or person, "terminal" for running commands/tests/builds, "docs" for writing or updating documentation, otherwise "generic".`;
@@ -95,16 +148,28 @@ function parseResponse(content: string | null): AgentResponse | null {
   try {
     const parsed = JSON.parse(content);
 
-    const hasValidAgents =
+    const hasValidAgentAssignments =
       Array.isArray(parsed?.selectedAgents) &&
-      parsed.selectedAgents.length > 0 &&
-      parsed.selectedAgents.every((agent: unknown) =>
-        VALID_AGENTS.includes(agent as AgentName),
+      parsed.selectedAgents.every(
+        (agent: unknown) =>
+          typeof agent === "object" &&
+          agent !== null &&
+          typeof (agent as { name?: unknown }).name === "string" &&
+          VALID_AGENTS.includes((agent as { name: AgentName }).name) &&
+          typeof (agent as { description?: unknown }).description ===
+            "string" &&
+          (agent as { description: string }).description.trim().length > 0,
       );
 
     const hasValidThoughts =
       Array.isArray(parsed?.thoughts) &&
       parsed.thoughts.every((thought: unknown) => typeof thought === "string");
+
+    const hasValidContextQuestions =
+      Array.isArray(parsed?.contextQuestions) &&
+      parsed.contextQuestions.every(
+        (question: unknown) => typeof question === "string",
+      );
 
     const hasValidSteps =
       Array.isArray(parsed?.steps) &&
@@ -117,13 +182,21 @@ function parseResponse(content: string | null): AgentResponse | null {
 
     if (
       (parsed?.kind === "plan_ready" || parsed?.kind === "needs_context") &&
-      hasValidAgents &&
+      hasValidAgentAssignments &&
       typeof parsed?.title === "string" &&
       typeof parsed?.summary === "string" &&
       typeof parsed?.contextRequest === "string" &&
+      hasValidContextQuestions &&
       hasValidThoughts &&
       hasValidSteps
     ) {
+      const selectedAgents: AgentAssignment[] = parsed.selectedAgents.map(
+        (agent: { name: AgentName; description: string }) => ({
+          name: agent.name,
+          description: agent.description.trim(),
+        }),
+      );
+
       const steps: PlanStep[] = parsed.steps.map(
         (step: { title: string; tool?: unknown }) => ({
           title: step.title,
@@ -136,9 +209,10 @@ function parseResponse(content: string | null): AgentResponse | null {
       if (parsed.kind === "needs_context") {
         return {
           kind: "needs_context",
-          selectedAgents: parsed.selectedAgents,
+          selectedAgents,
           thoughts: parsed.thoughts,
           contextRequest: parsed.contextRequest,
+          contextQuestions: parsed.contextQuestions,
         };
       }
 
@@ -148,7 +222,7 @@ function parseResponse(content: string | null): AgentResponse | null {
 
       return {
         kind: "plan_ready",
-        selectedAgents: parsed.selectedAgents,
+        selectedAgents,
         title: parsed.title,
         summary: parsed.summary,
         thoughts: parsed.thoughts,
@@ -164,8 +238,13 @@ function parseResponse(content: string | null): AgentResponse | null {
 
 export async function POST(req: NextRequest) {
   try {
-    const { query, existingPlan, revisionInstructions, snapshotDataUrl } =
-      await req.json();
+    const {
+      query,
+      existingPlan,
+      revisionInstructions,
+      snapshotDataUrl,
+      contextAnswers,
+    } = await req.json();
 
     if (!query || typeof query !== "string") {
       return NextResponse.json({ error: "Missing query" }, { status: 400 });
@@ -189,11 +268,25 @@ export async function POST(req: NextRequest) {
       typeof snapshotDataUrl === "string" &&
       snapshotDataUrl.startsWith("data:image/");
 
+    const hasContextAnswers =
+      Array.isArray(contextAnswers) &&
+      contextAnswers.some(
+        (answer: unknown) =>
+          typeof answer === "string" && answer.trim().length > 0,
+      );
+
+    const contextAnswersText = hasContextAnswers
+      ? `User-provided context answers:\n${contextAnswers
+          .filter((answer: unknown) => typeof answer === "string")
+          .map((answer: string, index: number) => `${index + 1}. ${answer}`)
+          .join("\n")}`
+      : "";
+
     const userContent = isRevision
-      ? `Original request: ${query}\n\nPrevious plan JSON: ${JSON.stringify(existingPlan)}\n\nUser feedback on the plan: ${revisionInstructions}`
+      ? `Original request: ${query}\n\nPrevious plan JSON: ${JSON.stringify(existingPlan)}\n\nUser feedback on the plan: ${revisionInstructions}${hasContextAnswers ? `\n\n${contextAnswersText}` : ""}`
       : hasSnapshot
-        ? `User request: ${query}\n\nThe user also attached a current snapshot for extra context. Use it if it helps disambiguate the issue.`
-        : `User request: ${query}`;
+        ? `User request: ${query}\n\nThe user also attached a current snapshot for extra context. Use it if it helps disambiguate the issue.${hasContextAnswers ? `\n\n${contextAnswersText}` : ""}`
+        : `User request: ${query}${hasContextAnswers ? `\n\n${contextAnswersText}` : ""}`;
 
     const openai = new OpenAI({ apiKey });
 

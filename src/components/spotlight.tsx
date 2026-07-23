@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
     AlertTriangle,
     Bot,
@@ -42,6 +43,11 @@ interface SuggestionItem {
 
 type AgentName = "Debug Agent" | "Testing Agent" | "Security Agent" | "Documentation Agent" | "Architecture Agent";
 
+interface AgentAssignment {
+    name: AgentName;
+    description: string;
+}
+
 type PlanTool = "jira" | "github" | "slack" | "terminal" | "docs" | "generic";
 
 interface PlanStep {
@@ -50,7 +56,7 @@ interface PlanStep {
 }
 
 interface AgentPlan {
-    selectedAgents: AgentName[];
+    selectedAgents: AgentAssignment[];
     title: string;
     summary: string;
     thoughts: string[];
@@ -58,9 +64,10 @@ interface AgentPlan {
 }
 
 interface ContextRequest {
-    selectedAgents: AgentName[];
+    selectedAgents: AgentAssignment[];
     thoughts: string[];
     contextRequest: string;
+    contextQuestions: string[];
 }
 
 type AgentResponse =
@@ -69,6 +76,16 @@ type AgentResponse =
 
 type Stage = "idle" | "thinking" | "context" | "plan" | "executing" | "done";
 type StepStatus = "pending" | "running" | "done";
+
+interface ExecutionSummary {
+    created: string[];
+    completed: string[];
+    details: { label: string; value: string }[];
+}
+
+const MIN_THINKING_MS = 10000;
+const THOUGHT_REVEAL_INTERVAL_MS = 900;
+const THOUGHT_REVEAL_SETTLE_MS = 800;
 
 const TOOL_META: Record<PlanTool, { label: string; icon: typeof Ticket; accentClass: string; activity: string }> = {
     jira: {
@@ -208,24 +225,82 @@ const toConversationPreview = (response: string, fallback: string) => {
     return `${content.slice(0, 137).trimEnd()}...`;
 };
 
-const getAgentIcon = (agent: AgentName) => {
-    if (agent === "Debug Agent") {
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const buildExecutionSummary = (plan: AgentPlan, agents: AgentAssignment[]): ExecutionSummary => {
+    const created: string[] = [];
+    const completed = plan.steps.map((step) => step.title);
+    const details: { label: string; value: string }[] = [];
+    const stamp = Date.now().toString().slice(-6);
+    const jiraId = `AGT-${stamp}`;
+    const incidentNumber = `INC-2026-${stamp}`;
+
+    if (plan.steps.some((step) => step.tool === "jira")) {
+        created.push("Created/updated Jira issue(s) for tracking and resolution");
+        details.push({ label: "Jira ID", value: jiraId });
+    }
+    details.push({ label: "Incident Number", value: incidentNumber });
+    if (plan.steps.some((step) => step.tool === "github")) {
+        created.push("Created/updated GitHub work items (branches/PR changes)");
+        details.push({ label: "GitHub Ref", value: `PR-${stamp}` });
+    }
+    if (plan.steps.some((step) => step.tool === "docs")) {
+        created.push("Created/updated technical documentation artifacts");
+        details.push({ label: "Documentation Set", value: `DOC-${stamp}` });
+    }
+    if (plan.steps.some((step) => step.tool === "slack")) {
+        created.push("Created stakeholder communication updates in Slack");
+        details.push({ label: "Slack Thread", value: `SLK-${stamp}` });
+    }
+    if (created.length === 0) {
+        created.push("Created an execution trail for all approved plan steps");
+        details.push({ label: "Execution Run", value: `RUN-${stamp}` });
+    }
+
+    for (const agent of agents) {
+        details.push({ label: agent.name, value: agent.description });
+    }
+
+    return { created, completed, details };
+};
+
+const getAgentIcon = (agentName: AgentName) => {
+    if (agentName === "Debug Agent") {
         return Bot;
     }
 
-    if (agent === "Testing Agent") {
+    if (agentName === "Testing Agent") {
         return TestTube;
     }
 
-    if (agent === "Security Agent") {
+    if (agentName === "Security Agent") {
         return Shield;
     }
 
-    if (agent === "Documentation Agent") {
+    if (agentName === "Documentation Agent") {
         return BookOpen;
     }
 
     return Brain;
+};
+
+const getPrimaryAgentForTool = (tool: PlanTool, agents: AgentAssignment[]): AgentAssignment | null => {
+    if (agents.length === 0) {
+        return null;
+    }
+
+    const toolToAgent: Partial<Record<PlanTool, AgentName>> = {
+        terminal: "Debug Agent",
+        docs: "Documentation Agent",
+        jira: "Architecture Agent",
+    };
+
+    const preferred = toolToAgent[tool];
+    if (!preferred) {
+        return agents[0];
+    }
+
+    return agents.find((agent) => agent.name === preferred) ?? agents[0];
 };
 
 export function Spotlight() {
@@ -239,17 +314,23 @@ export function Spotlight() {
     const [lastQuery, setLastQuery] = useState("");
     const [revisionInput, setRevisionInput] = useState("");
     const [isRevising, setIsRevising] = useState(false);
-    const [selectedAgents, setSelectedAgents] = useState<AgentName[]>([]);
+    const [selectedAgents, setSelectedAgents] = useState<AgentAssignment[]>([]);
     const [contextRequest, setContextRequest] = useState<string | null>(null);
+    const [contextQuestions, setContextQuestions] = useState<string[]>([]);
+    const [contextAnswers, setContextAnswers] = useState<string[]>([]);
     const [snapshotDataUrl, setSnapshotDataUrl] = useState<string | null>(null);
     const [snapshotName, setSnapshotName] = useState<string | null>(null);
+    const [captureError, setCaptureError] = useState<string | null>(null);
+    const [isCapturing, setIsCapturing] = useState(false);
     const [visibleThoughtCount, setVisibleThoughtCount] = useState(0);
     const [stepStatuses, setStepStatuses] = useState<StepStatus[]>([]);
+    const [executionSummary, setExecutionSummary] = useState<ExecutionSummary | null>(null);
+    const [nextPromptInput, setNextPromptInput] = useState("");
 
     const spotlightInputRef = useRef<HTMLInputElement>(null);
-    const snapshotInputRef = useRef<HTMLInputElement>(null);
     const thoughtTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const executionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const requestRunRef = useRef(0);
 
     useEffect(() => {
         try {
@@ -338,6 +419,7 @@ export function Spotlight() {
     };
 
     const resetFlow = () => {
+        requestRunRef.current += 1;
         setStage("idle");
         setPlan(null);
         setPlanError(null);
@@ -345,18 +427,34 @@ export function Spotlight() {
         setLastQuery("");
         setSelectedAgents([]);
         setContextRequest(null);
+        setContextQuestions([]);
+        setContextAnswers([]);
         setSnapshotDataUrl(null);
         setSnapshotName(null);
+        setCaptureError(null);
+        setIsCapturing(false);
         setVisibleThoughtCount(0);
         setStepStatuses([]);
-        if (snapshotInputRef.current) {
-            snapshotInputRef.current.value = "";
+        setExecutionSummary(null);
+        setNextPromptInput("");
+        if (thoughtTimerRef.current) {
+            clearInterval(thoughtTimerRef.current);
+            thoughtTimerRef.current = null;
+        }
+        if (executionTimerRef.current) {
+            clearTimeout(executionTimerRef.current);
+            executionTimerRef.current = null;
         }
     };
 
     const requestPlan = async (
         query: string,
-        options?: { existingPlan?: AgentPlan; revisionInstructions?: string; snapshotDataUrl?: string | null }
+        options?: {
+            existingPlan?: AgentPlan;
+            revisionInstructions?: string;
+            snapshotDataUrl?: string | null;
+            contextAnswers?: string[];
+        }
     ): Promise<AgentResponse> => {
         const res = await fetch("/api/plan", {
             method: "POST",
@@ -366,6 +464,7 @@ export function Spotlight() {
                 existingPlan: options?.existingPlan,
                 revisionInstructions: options?.revisionInstructions,
                 snapshotDataUrl: options?.snapshotDataUrl,
+                contextAnswers: options?.contextAnswers,
             }),
         });
 
@@ -378,18 +477,28 @@ export function Spotlight() {
         return data as AgentResponse;
     };
 
-    const revealThoughtsThenShowPlan = (thoughtCount: number) => {
+    const revealThoughts = (thoughtCount: number, requestId: number): Promise<void> => {
+        return new Promise((resolve) => {
         if (thoughtTimerRef.current) {
             clearInterval(thoughtTimerRef.current);
         }
 
         if (thoughtCount === 0) {
-            setStage("plan");
-            return;
+                resolve();
+                return;
         }
 
         let revealed = 0;
         thoughtTimerRef.current = setInterval(() => {
+            if (requestId !== requestRunRef.current) {
+                if (thoughtTimerRef.current) {
+                    clearInterval(thoughtTimerRef.current);
+                    thoughtTimerRef.current = null;
+                }
+                resolve();
+                return;
+            }
+
             revealed += 1;
             setVisibleThoughtCount(revealed);
 
@@ -398,35 +507,77 @@ export function Spotlight() {
                     clearInterval(thoughtTimerRef.current);
                     thoughtTimerRef.current = null;
                 }
-                setTimeout(() => setStage("plan"), 400);
+                    setTimeout(() => resolve(), THOUGHT_REVEAL_SETTLE_MS);
             }
-        }, 650);
+            }, THOUGHT_REVEAL_INTERVAL_MS);
+        });
     };
 
     const runPlanRequest = async (
         query: string,
-        options?: { existingPlan?: AgentPlan; revisionInstructions?: string; snapshotDataUrl?: string | null }
+        options?: {
+            existingPlan?: AgentPlan;
+            revisionInstructions?: string;
+            snapshotDataUrl?: string | null;
+            contextAnswers?: string[];
+        }
     ) => {
+        const requestId = ++requestRunRef.current;
+        const startedAt = Date.now();
         setPlanError(null);
+        setCaptureError(null);
         setVisibleThoughtCount(0);
         setStage("thinking");
 
         try {
             const response = await requestPlan(query, options);
+            if (requestId !== requestRunRef.current) {
+                return;
+            }
+
             setSelectedAgents(response.selectedAgents);
+
+            const revealPromise =
+                response.kind === "plan_ready" ? (() => {
+                    setPlan(response);
+                    return revealThoughts(response.thoughts.length, requestId);
+                })() : Promise.resolve();
+
+            const remaining = Math.max(0, MIN_THINKING_MS - (Date.now() - startedAt));
+            await Promise.all([remaining > 0 ? sleep(remaining) : Promise.resolve(), revealPromise]);
+
+            if (requestId !== requestRunRef.current) {
+                return;
+            }
 
             if (response.kind === "needs_context") {
                 setPlan(null);
                 setContextRequest(response.contextRequest);
+                setContextQuestions(response.contextQuestions);
+                setContextAnswers(response.contextQuestions.map(() => ""));
                 setVisibleThoughtCount(response.thoughts.length);
                 setStage("context");
                 return;
             }
 
             setContextRequest(null);
-            setPlan(response);
-            revealThoughtsThenShowPlan(response.thoughts.length);
+            setContextQuestions([]);
+            setContextAnswers([]);
+            setStage("plan");
         } catch (error) {
+            if (requestId !== requestRunRef.current) {
+                return;
+            }
+
+            const remaining = Math.max(0, MIN_THINKING_MS - (Date.now() - startedAt));
+            if (remaining > 0) {
+                await sleep(remaining);
+            }
+
+            if (requestId !== requestRunRef.current) {
+                return;
+            }
+
             setPlanError(error instanceof Error ? error.message : "Failed to generate a plan");
             setStage("plan");
         }
@@ -446,8 +597,12 @@ export function Spotlight() {
         setRevisionInput("");
         setSelectedAgents([]);
         setContextRequest(null);
+        setContextQuestions([]);
+        setContextAnswers([]);
         setSnapshotDataUrl(null);
         setSnapshotName(null);
+        setCaptureError(null);
+        setExecutionSummary(null);
         await runPlanRequest(prompt);
     };
 
@@ -471,24 +626,13 @@ export function Spotlight() {
         setPlanError(null);
 
         try {
-            const response = await requestPlan(lastQuery, {
+            setRevisionInput("");
+            await runPlanRequest(lastQuery, {
                 existingPlan: plan,
                 revisionInstructions: instructions,
                 snapshotDataUrl,
+                contextAnswers,
             });
-
-            if (response.kind === "needs_context") {
-                setContextRequest(response.contextRequest);
-                setSelectedAgents(response.selectedAgents);
-                setVisibleThoughtCount(response.thoughts.length);
-                setStage("context");
-                return;
-            }
-
-            setPlan(response);
-            setSelectedAgents(response.selectedAgents);
-            setVisibleThoughtCount(response.thoughts.length);
-            setRevisionInput("");
         } catch (error) {
             setPlanError(error instanceof Error ? error.message : "Failed to update the plan");
         } finally {
@@ -496,42 +640,123 @@ export function Spotlight() {
         }
     };
 
-    const handleSnapshotSelection = async (event: React.ChangeEvent<HTMLInputElement>) => {
-        const file = event.target.files?.[0];
-        if (!file || !lastQuery) {
+    const handleCaptureScreenArea = useCallback(async () => {
+        if (!lastQuery || isCapturing) {
             return;
         }
 
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => {
-                if (typeof reader.result === "string") {
-                    resolve(reader.result);
-                    return;
+        setIsCapturing(true);
+        setCaptureError(null);
+
+        try {
+            // Simulates the OS-level Ctrl+Shift+P screenshot shortcut, then Ctrl+V to
+            // paste the resulting clipboard image back into this window, where the
+            // paste listener below picks it up as the snapshot.
+            await invoke("simulate_capture_and_paste");
+        } catch (error) {
+            setCaptureError(error instanceof Error ? error.message : "Failed to capture the selected screen area");
+        } finally {
+            setIsCapturing(false);
+        }
+    }, [lastQuery, isCapturing]);
+
+    const handlePastedSnapshot = useCallback((dataUrl: string) => {
+        setSnapshotDataUrl(dataUrl);
+        setSnapshotName("Pasted image");
+        setCaptureError(null);
+    }, []);
+
+    useEffect(() => {
+        if (stage !== "context") {
+            return;
+        }
+
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "p") {
+                event.preventDefault();
+                handleCaptureScreenArea();
+            }
+        };
+
+        window.addEventListener("keydown", handleKeyDown);
+        return () => window.removeEventListener("keydown", handleKeyDown);
+    }, [stage, handleCaptureScreenArea]);
+
+    useEffect(() => {
+        if (stage !== "context") {
+            return;
+        }
+
+        const handlePaste = (event: ClipboardEvent) => {
+            const items = event.clipboardData?.items;
+            if (!items) {
+                return;
+            }
+
+            for (const item of items) {
+                if (!item.type.startsWith("image/")) {
+                    continue;
                 }
 
-                reject(new Error("Failed to read snapshot"));
-            };
-            reader.onerror = () => reject(new Error("Failed to read snapshot"));
-            reader.readAsDataURL(file);
-        });
+                const file = item.getAsFile();
+                if (!file) {
+                    continue;
+                }
 
-        setSnapshotDataUrl(dataUrl);
-        setSnapshotName(file.name);
-        await runPlanRequest(lastQuery, { snapshotDataUrl: dataUrl });
+                event.preventDefault();
+                const reader = new FileReader();
+                reader.onload = () => {
+                    if (typeof reader.result === "string") {
+                        handlePastedSnapshot(reader.result);
+                    }
+                };
+                reader.readAsDataURL(file);
+                break;
+            }
+        };
+
+        window.addEventListener("paste", handlePaste);
+        return () => window.removeEventListener("paste", handlePaste);
+    }, [stage, handlePastedSnapshot]);
+
+    const handleContextAnswerChange = (index: number, value: string) => {
+        setContextAnswers((current) => current.map((answer, answerIndex) => (answerIndex === index ? value : answer)));
+    };
+
+    const handleContextSubmit = async (event: React.FormEvent) => {
+        event.preventDefault();
+        if (!lastQuery || isCapturing) {
+            return;
+        }
+
+        await runPlanRequest(lastQuery, {
+            snapshotDataUrl,
+            contextAnswers,
+        });
     };
 
     const runExecutionStep = (steps: PlanStep[], index: number) => {
         if (index >= steps.length) {
             executionTimerRef.current = setTimeout(() => {
+                if (plan) {
+                    setExecutionSummary(buildExecutionSummary(plan, selectedAgents));
+                }
                 setStage("done");
-            }, 500);
+            }, 1000);
             return;
         }
 
         setStepStatuses((current) => current.map((status, i) => (i === index ? "running" : status)));
 
-        const duration = steps[index].tool === "generic" ? 900 : 1200;
+        const durationByTool: Record<PlanTool, number> = {
+            jira: 4200,
+            github: 3600,
+            slack: 2500,
+            terminal: 3400,
+            docs: 2800,
+            generic: 2600,
+        };
+        const duration = durationByTool[steps[index].tool];
         executionTimerRef.current = setTimeout(() => {
             setStepStatuses((current) => current.map((status, i) => (i === index ? "done" : status)));
             runExecutionStep(steps, index + 1);
@@ -543,7 +768,9 @@ export function Spotlight() {
             return;
         }
 
+        requestRunRef.current += 1;
         setStepStatuses(plan.steps.map(() => "pending"));
+        setExecutionSummary(null);
         setStage("executing");
         runExecutionStep(plan.steps, 0);
     };
@@ -554,11 +781,37 @@ export function Spotlight() {
 
     const handleFinishExecution = () => {
         if (plan) {
-            const summary = `${plan.summary} Steps executed: ${plan.steps.map((step) => step.title).join(" -> ")}`;
+            const createdSummary = executionSummary?.created.join("; ") ?? "Execution artifacts created.";
+            const completedSummary = executionSummary?.completed.join(" -> ") ?? plan.steps.map((step) => step.title).join(" -> ");
+            const detailsSummary = executionSummary?.details.map((detail) => `${detail.label}: ${detail.value}`).join("; ") ?? "No additional execution details.";
+            const summary = `${plan.summary} Created: ${createdSummary}. Completed: ${completedSummary}. Details: ${detailsSummary}.`;
             recordConversation(lastQuery, summary, "Plan executed");
         }
 
         resetFlow();
+    };
+
+    const handleNextPromptSubmit = async (event: React.FormEvent) => {
+        event.preventDefault();
+        const prompt = nextPromptInput.trim();
+        if (!prompt) {
+            return;
+        }
+
+        setNextPromptInput("");
+        setSpotlightInput("");
+        setPlan(null);
+        setRevisionInput("");
+        setSelectedAgents([]);
+        setContextRequest(null);
+        setContextQuestions([]);
+        setContextAnswers([]);
+        setSnapshotDataUrl(null);
+        setSnapshotName(null);
+        setCaptureError(null);
+        setExecutionSummary(null);
+        setLastQuery(prompt);
+        await runPlanRequest(prompt);
     };
 
     const stageLabel =
@@ -603,18 +856,11 @@ export function Spotlight() {
                                 onChange={(event) => setSpotlightInput(event.target.value)}
                                 placeholder="Ask the agent to investigate, explain, or act..."
                                 className="min-w-0 flex-1 bg-transparent text-sm text-[color:var(--foreground)] outline-none placeholder:text-[color:var(--muted-foreground)] sm:text-base"
-                                disabled={stage === "thinking" || stage === "executing"}
+                                disabled={stage === "thinking" || stage === "executing" || isCapturing}
                             />
                             <span className="surface-pill">Enter</span>
                         </div>
                     </form>
-                    <input
-                        ref={snapshotInputRef}
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={handleSnapshotSelection}
-                    />
                 </div>
 
                 <div className="px-5 py-5 sm:px-7">
@@ -695,7 +941,7 @@ export function Spotlight() {
                     )}
 
                     {stage === "thinking" && (
-                        <div className={`surface-card rounded-[1.4rem] p-6 transition-all duration-300 ${spotlightBodyHeightClass}`}>
+                        <div className={`surface-card custom-scrollbar max-h-[70vh] overflow-y-auto rounded-[1.4rem] p-6 transition-all duration-300 ${spotlightBodyHeightClass}`}>
                             <div className="flex flex-col items-center text-center">
                                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-white/5 text-[#76d3ff]">
                                     <Loader2 className="h-5 w-5 animate-spin" />
@@ -709,11 +955,11 @@ export function Spotlight() {
                             {selectedAgents.length > 0 && (
                                 <div className="mt-4 flex flex-wrap justify-center gap-2">
                                     {selectedAgents.map((agent) => {
-                                        const AgentIcon = getAgentIcon(agent);
+                                        const AgentIcon = getAgentIcon(agent.name);
                                         return (
-                                            <span key={agent} className="surface-pill">
+                                            <span key={agent.name} className="surface-pill" title={agent.description}>
                                                 <AgentIcon className="h-3.5 w-3.5" />
-                                                {agent}
+                                                {agent.name}
                                             </span>
                                         );
                                     })}
@@ -745,24 +991,24 @@ export function Spotlight() {
                     )}
 
                     {stage === "context" && (
-                        <div className="surface-card rounded-[1.4rem] p-6 transition-all duration-300">
+                        <div className="surface-card custom-scrollbar max-h-[70vh] overflow-y-auto rounded-[1.4rem] p-6 transition-all duration-300">
                             <div className="space-y-5">
                                 <div className="text-center">
                                     <p className="surface-kicker">Extra context required</p>
-                                    <h2 className="mt-1 text-lg font-semibold text-[color:var(--foreground)]">The agent needs a snapshot</h2>
+                                    <h2 className="mt-1 text-lg font-semibold text-[color:var(--foreground)]">The agent needs a screen capture</h2>
                                     <p className="mt-2 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                                        {contextRequest ?? "Please share a snapshot so the agent can continue."}
+                                        {contextRequest ?? "Please capture a portion of the screen so the agent can continue."}
                                     </p>
                                 </div>
 
                                 {selectedAgents.length > 0 && (
                                     <div className="flex flex-wrap justify-center gap-2">
                                         {selectedAgents.map((agent) => {
-                                            const AgentIcon = getAgentIcon(agent);
+                                            const AgentIcon = getAgentIcon(agent.name);
                                             return (
-                                                <span key={agent} className="surface-pill">
+                                                <span key={agent.name} className="surface-pill" title={agent.description}>
                                                     <AgentIcon className="h-3.5 w-3.5" />
-                                                    {agent}
+                                                    {agent.name}
                                                 </span>
                                             );
                                         })}
@@ -771,23 +1017,55 @@ export function Spotlight() {
 
                                 {snapshotName && (
                                     <div className="rounded-xl border border-white/10 bg-[rgba(8,15,26,0.4)] px-4 py-3 text-sm text-[color:var(--muted-foreground)]">
-                                        Selected snapshot: <span className="text-[color:var(--foreground)]">{snapshotName}</span>
+                                        Latest capture source: <span className="text-[color:var(--foreground)]">{snapshotName}</span>
                                     </div>
                                 )}
 
-                                <div className="flex flex-wrap items-center justify-center gap-3">
-                                    <button
-                                        type="button"
-                                        onClick={() => snapshotInputRef.current?.click()}
-                                        className="surface-button"
-                                    >
-                                        <FileText className="h-4 w-4" />
-                                        Select snapshot
-                                    </button>
-                                    <button type="button" onClick={handleDiscardPlan} className="surface-pill">
-                                        Cancel
-                                    </button>
-                                </div>
+                                {captureError && (
+                                    <div className="rounded-xl border border-[rgba(248,113,113,0.3)] bg-[rgba(248,113,113,0.08)] px-4 py-3 text-sm text-[rgb(254,202,202)]">
+                                        {captureError}
+                                    </div>
+                                )}
+
+                                <p className="text-center text-xs text-[color:var(--muted-foreground)]">
+                                    Agent reasoning stays active for at least 20 seconds to mimic real autonomous analysis.
+                                </p>
+
+                                <p className="text-center text-xs text-[color:var(--muted-foreground)]">
+                                    Tip: press <span className="text-[color:var(--foreground)]">Ctrl+Shift+P</span> to capture the screen, then <span className="text-[color:var(--foreground)]">Ctrl+V</span> to paste an image directly.
+                                </p>
+
+                                <form onSubmit={handleContextSubmit} className="space-y-3">
+                                    {contextQuestions.map((question, index) => (
+                                        <div key={`${question}-${index}`} className="space-y-1.5">
+                                            <p className="text-xs font-medium text-[color:var(--foreground)]">{index + 1}. {question}</p>
+                                            <input
+                                                value={contextAnswers[index] ?? ""}
+                                                onChange={(event) => handleContextAnswerChange(index, event.target.value)}
+                                                placeholder="Type your answer"
+                                                className="surface-input w-full rounded-xl px-3 py-2.5 text-sm text-[color:var(--foreground)] outline-none placeholder:text-[color:var(--muted-foreground)]"
+                                            />
+                                        </div>
+                                    ))}
+
+                                    <div className="flex flex-wrap items-center justify-center gap-3">
+                                        <button
+                                            type="button"
+                                            onClick={handleCaptureScreenArea}
+                                            className="surface-button"
+                                            disabled={isCapturing}
+                                        >
+                                            <FileText className="h-4 w-4" />
+                                            {isCapturing ? "Capturing..." : "Capture screen area"}
+                                        </button>
+                                        <button type="submit" className="surface-button" disabled={isCapturing}>
+                                            Continue
+                                        </button>
+                                        <button type="button" onClick={handleDiscardPlan} className="surface-pill">
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </form>
                             </div>
                         </div>
                     )}
@@ -826,11 +1104,11 @@ export function Spotlight() {
                                     {selectedAgents.length > 0 && (
                                         <div className="flex flex-wrap gap-2">
                                             {selectedAgents.map((agent) => {
-                                                const AgentIcon = getAgentIcon(agent);
+                                                const AgentIcon = getAgentIcon(agent.name);
                                                 return (
-                                                    <span key={agent} className="surface-pill">
+                                                    <span key={agent.name} className="surface-pill" title={agent.description}>
                                                         <AgentIcon className="h-3.5 w-3.5" />
-                                                        {agent}
+                                                        {agent.name}
                                                     </span>
                                                 );
                                             })}
@@ -915,11 +1193,11 @@ export function Spotlight() {
                             {selectedAgents.length > 0 && (
                                 <div className="mt-4 flex flex-wrap gap-2">
                                     {selectedAgents.map((agent) => {
-                                        const AgentIcon = getAgentIcon(agent);
+                                        const AgentIcon = getAgentIcon(agent.name);
                                         return (
-                                            <span key={agent} className="surface-pill">
+                                            <span key={agent.name} className="surface-pill" title={agent.description}>
                                                 <AgentIcon className="h-3.5 w-3.5" />
-                                                {agent}
+                                                {agent.name}
                                             </span>
                                         );
                                     })}
@@ -931,6 +1209,7 @@ export function Spotlight() {
                                     const meta = TOOL_META[step.tool];
                                     const ToolIcon = meta.icon;
                                     const status = stepStatuses[index] ?? "pending";
+                                    const primaryAgent = getPrimaryAgentForTool(step.tool, selectedAgents);
 
                                     return (
                                         <li
@@ -958,7 +1237,9 @@ export function Spotlight() {
                                                     </span>
                                                 </div>
                                                 {status === "running" && (
-                                                    <p className="mt-1 text-xs text-[#76d3ff]">{meta.activity}...</p>
+                                                    <p className="mt-1 text-xs text-[#76d3ff]">
+                                                        {primaryAgent ? `${primaryAgent.name}: ${primaryAgent.description}` : meta.activity}...
+                                                    </p>
                                                 )}
                                                 {status === "done" && (
                                                     <p className="mt-1 text-xs text-[color:var(--muted-foreground)]">Done</p>
@@ -972,7 +1253,7 @@ export function Spotlight() {
                     )}
 
                     {stage === "done" && plan && (
-                        <div className={`surface-card rounded-[1.4rem] p-6 transition-all duration-300 ${spotlightBodyHeightClass}`}>
+                        <div className={`surface-card custom-scrollbar max-h-[70vh] overflow-y-auto rounded-[1.4rem] p-6 transition-all duration-300 ${spotlightBodyHeightClass}`}>
                             <div className="flex flex-col items-center text-center">
                                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[rgba(74,222,128,0.35)] bg-[rgba(74,222,128,0.12)] text-[#4ade80]">
                                     <CheckCircle2 className="h-6 w-6" />
@@ -984,11 +1265,11 @@ export function Spotlight() {
                             {selectedAgents.length > 0 && (
                                 <div className="mt-4 flex flex-wrap justify-center gap-2">
                                     {selectedAgents.map((agent) => {
-                                        const AgentIcon = getAgentIcon(agent);
+                                        const AgentIcon = getAgentIcon(agent.name);
                                         return (
-                                            <span key={agent} className="surface-pill">
+                                            <span key={agent.name} className="surface-pill" title={agent.description}>
                                                 <AgentIcon className="h-3.5 w-3.5" />
-                                                {agent}
+                                                {agent.name}
                                             </span>
                                         );
                                     })}
@@ -1010,6 +1291,51 @@ export function Spotlight() {
                                         </div>
                                     );
                                 })}
+                            </div>
+
+                            {executionSummary && (
+                                <div className="mx-auto mt-5 w-full max-w-2xl rounded-xl border border-white/10 bg-[rgba(8,15,26,0.45)] p-4">
+                                    <p className="surface-kicker">Execution summary</p>
+                                    <div className="mt-2 space-y-2">
+                                        <p className="text-sm font-medium text-[color:var(--foreground)]">What was created</p>
+                                        {executionSummary.created.map((item) => (
+                                            <p key={item} className="text-xs text-[color:var(--muted-foreground)]">
+                                                - {item}
+                                            </p>
+                                        ))}
+                                    </div>
+                                    <div className="mt-3 space-y-2">
+                                        <p className="text-sm font-medium text-[color:var(--foreground)]">What was done</p>
+                                        {executionSummary.completed.map((item) => (
+                                            <p key={item} className="text-xs text-[color:var(--muted-foreground)]">
+                                                - {item}
+                                            </p>
+                                        ))}
+                                    </div>
+                                    <div className="mt-3 space-y-2">
+                                        <p className="text-sm font-medium text-[color:var(--foreground)]">Details</p>
+                                        {executionSummary.details.map((item) => (
+                                            <p key={`${item.label}-${item.value}`} className="text-xs text-[color:var(--muted-foreground)]">
+                                                - {item.label}: {item.value}
+                                            </p>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            <div className="mx-auto mt-5 w-full max-w-xl rounded-xl border border-white/10 bg-[rgba(8,15,26,0.45)] p-4">
+                                <p className="text-sm font-medium text-[color:var(--foreground)]">What next should I work on?</p>
+                                <form onSubmit={handleNextPromptSubmit} className="mt-3 flex flex-col gap-2 sm:flex-row">
+                                    <input
+                                        value={nextPromptInput}
+                                        onChange={(event) => setNextPromptInput(event.target.value)}
+                                        placeholder="Ask the agent what to do next..."
+                                        className="surface-input min-w-0 flex-1 rounded-xl px-3 py-2.5 text-sm text-[color:var(--foreground)] outline-none placeholder:text-[color:var(--muted-foreground)]"
+                                    />
+                                    <button type="submit" className="surface-button" disabled={!nextPromptInput.trim()}>
+                                        Continue
+                                    </button>
+                                </form>
                             </div>
 
                             <div className="mt-5 flex justify-center">

@@ -1,12 +1,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::env;
+use base64::Engine;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
+#[cfg(target_os = "macos")]
 use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
 
 // --- MCP and JSON-RPC Structures ---
@@ -80,6 +85,108 @@ struct McpServersConfig {
     mcp_servers: HashMap<String, McpServerConfig>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenCaptureResult {
+    data_url: String,
+    label: String,
+}
+
+fn temp_capture_path() -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    env::temp_dir().join(format!("agent-spotlight-capture-{}.png", timestamp))
+}
+
+fn png_to_data_url(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|error| format!("Failed to read capture: {}", error))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:image/png;base64,{}", encoded))
+}
+
+fn run_capture_command(program: &str, args: &[&str], output_path: &Path) -> Result<bool, String> {
+    let status = match Command::new(program).args(args).status() {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Failed to launch {}: {}", program, error)),
+    };
+
+    if !status.success() {
+        return Err(format!("{} exited before a screen area was captured", program));
+    }
+
+    if !output_path.exists() {
+        return Err(format!("{} did not produce a capture image", program));
+    }
+
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_screen_area_linux(output_path: &Path) -> Result<String, String> {
+    let output_str = output_path
+        .to_str()
+        .ok_or_else(|| "Capture path is not valid UTF-8".to_string())?;
+
+    let attempts = [
+        ("gnome-screenshot", vec!["-a", "-f", output_str], "GNOME Screenshot"),
+        ("spectacle", vec!["-r", "-b", "-n", "-o", output_str], "Spectacle"),
+        ("scrot", vec!["-s", output_str], "scrot"),
+        ("maim", vec!["-s", output_str], "maim"),
+    ];
+
+    for (program, args, label) in attempts {
+        match run_capture_command(program, &args, output_path) {
+            Ok(true) => return Ok(label.to_string()),
+            Ok(false) => continue,
+            Err(error) => {
+                if output_path.exists() {
+                    let _ = fs::remove_file(output_path);
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    match Command::new("slurp").output() {
+        Ok(region_output) if region_output.status.success() => {
+            let region = String::from_utf8_lossy(&region_output.stdout).trim().to_string();
+            if region.is_empty() {
+                return Err("No screen area was selected".to_string());
+            }
+
+            match Command::new("grim")
+                .args(["-g", region.as_str(), output_str])
+                .status()
+            {
+                Ok(status) if status.success() && output_path.exists() => {
+                    return Ok("grim/slurp".to_string())
+                }
+                Ok(_) => return Err("grim did not produce a capture image".to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Failed to launch grim: {}", error)),
+            }
+        }
+        Ok(_) => {
+            return Err("No screen area was selected".to_string());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Failed to launch slurp: {}", error)),
+    }
+
+    Err(
+        "No supported Linux capture tool is installed. Install gnome-screenshot, spectacle, scrot, maim, or grim+slurp."
+            .to_string(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_screen_area_linux(_output_path: &Path) -> Result<String, String> {
+    Err("Native screen-area capture is currently implemented only for Linux in this build".to_string())
+}
+
 // --- Tauri Commands ---
 
 #[tauri::command]
@@ -133,6 +240,145 @@ async fn call_tool(
     }
 }
 
+#[tauri::command]
+fn capture_screen_area(app_handle: tauri::AppHandle) -> Result<ScreenCaptureResult, String> {
+    let window = app_handle.get_webview_window("main");
+
+    if let Some(window) = &window {
+        let _ = window.hide();
+    }
+
+    thread::sleep(Duration::from_millis(180));
+
+    let output_path = temp_capture_path();
+    let capture_result = capture_screen_area_linux(&output_path);
+
+    if let Some(window) = &window {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+
+    let label = capture_result?;
+    let data_url = png_to_data_url(&output_path)?;
+    let _ = fs::remove_file(&output_path);
+
+    Ok(ScreenCaptureResult { data_url, label })
+}
+
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    env::var("WAYLAND_DISPLAY").is_ok()
+        || env::var("XDG_SESSION_TYPE")
+            .map(|value| value.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
+// Linux input-event-codes.h keycodes used to build ydotool "key" sequences,
+// since ydotool (unlike xdotool) has no symbolic combo syntax such as "ctrl+v".
+#[cfg(target_os = "linux")]
+const KEY_LEFTCTRL: u32 = 29;
+#[cfg(target_os = "linux")]
+const KEY_LEFTSHIFT: u32 = 42;
+#[cfg(target_os = "linux")]
+const KEY_P: u32 = 25;
+#[cfg(target_os = "linux")]
+const KEY_V: u32 = 47;
+
+#[cfg(target_os = "linux")]
+fn simulate_key_combo_ydotool(keycodes: &[u32]) -> Result<(), String> {
+    let mut sequence: Vec<String> = keycodes.iter().map(|code| format!("{}:1", code)).collect();
+    sequence.extend(keycodes.iter().rev().map(|code| format!("{}:0", code)));
+
+    let args: Vec<&str> = std::iter::once("key")
+        .chain(sequence.iter().map(String::as_str))
+        .collect();
+
+    match Command::new("ydotool").args(&args).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "ydotool exited with status {} while simulating the shortcut. Make sure the ydotoold daemon is running and this user can access it.",
+            status
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+            "ydotool is required to simulate keyboard shortcuts on Wayland. Install it (e.g. sudo apt install ydotool), start the ydotoold daemon, and ensure this user has permission to use it."
+                .to_string(),
+        ),
+        Err(error) => Err(format!("Failed to launch ydotool: {}", error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn simulate_key_combo_xdotool(key_combo: &str) -> Result<(), String> {
+    match Command::new("xdotool")
+        .args(["key", "--clearmodifiers", key_combo])
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "xdotool exited with status {} while simulating {}",
+            status, key_combo
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+            "xdotool is required to simulate keyboard shortcuts. Install it with your package manager (e.g. sudo apt install xdotool)."
+                .to_string(),
+        ),
+        Err(error) => Err(format!("Failed to launch xdotool: {}", error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn simulate_capture_shortcut_linux() -> Result<(), String> {
+    if is_wayland_session() {
+        simulate_key_combo_ydotool(&[KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_P])
+    } else {
+        simulate_key_combo_xdotool("ctrl+shift+p")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn simulate_paste_shortcut_linux() -> Result<(), String> {
+    if is_wayland_session() {
+        simulate_key_combo_ydotool(&[KEY_LEFTCTRL, KEY_V])
+    } else {
+        simulate_key_combo_xdotool("ctrl+v")
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn simulate_capture_shortcut_linux() -> Result<(), String> {
+    Err("Simulated keyboard shortcuts are currently implemented only for Linux in this build".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn simulate_paste_shortcut_linux() -> Result<(), String> {
+    Err("Simulated keyboard shortcuts are currently implemented only for Linux in this build".to_string())
+}
+
+#[tauri::command]
+fn simulate_capture_and_paste(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let window = app_handle.get_webview_window("main");
+
+    if let Some(window) = &window {
+        let _ = window.hide();
+    }
+
+    thread::sleep(Duration::from_millis(200));
+
+    simulate_capture_shortcut_linux()?;
+
+    thread::sleep(Duration::from_millis(2500));
+
+    if let Some(window) = &window {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+
+    thread::sleep(Duration::from_millis(200));
+
+    simulate_paste_shortcut_linux()?;
+
+    Ok(())
+}
 
 // --- Setup Logic ---
 
@@ -293,7 +539,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::new())
-        .invoke_handler(tauri::generate_handler![list_tools, call_tool])
+        .invoke_handler(tauri::generate_handler![list_tools, call_tool, capture_screen_area, simulate_capture_and_paste])
         .setup(|app| {
             let window = app.get_webview_window("main").unwrap();
             #[cfg(target_os = "macos")]
