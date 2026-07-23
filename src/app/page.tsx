@@ -1,5 +1,4 @@
 import { Spotlight } from "@/components/spotlight";
-import { url } from "inspector";
 
 export default function Home() {
   return (
