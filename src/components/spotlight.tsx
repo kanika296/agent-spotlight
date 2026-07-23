@@ -19,6 +19,7 @@ import {
 import { useDebounce } from "@/hooks/useDebounce";
 import ResultItemComponent from "./ResultItem";
 import { AnimatePresence, motion } from "framer-motion";
+import { ConversationHistory } from "./history";
 
 // --- Type Definitions ---
 
@@ -53,7 +54,7 @@ const getServerNameForTool = (toolName: string, tools: Tool[]): string => {
   if (tool?.server_name) {
     return tool.server_name;
   }
-  
+
   // Fallback to 'filesystem' if no server name is found (for backward compatibility)
   if (process.env.NODE_ENV === 'development') {
     console.warn(`No server name found for tool ${toolName}, falling back to 'filesystem'`);
@@ -84,7 +85,7 @@ export function Spotlight() {
     { icon: Wand2, title: "Generate Fix" },
     { icon: Zap, title: "Optimize Code" },
   ];
-  
+
   const agents = [
     { icon: Bot, title: "Debug Agent" },
     { icon: BookOpen, title: "Documentation Agent" },
@@ -94,20 +95,20 @@ export function Spotlight() {
   ];
   useEffect(() => {
     inputRef.current?.focus();
-    
+
     // Poll for tools until they're available
     const checkTools = async (retryCount = 0, delay = 500) => {
       const maxRetries = 10; // Maximum number of retry attempts
       const maxDelay = 8000; // Maximum delay of 8 seconds
-      
+
       try {
         const availableTools = await invoke<Tool[]>("list_tools");
-        
+
         // Only log in development to prevent sensitive data exposure
         if (process.env.NODE_ENV === 'development') {
           console.log("Available tools:", availableTools);
         }
-        
+
         if (availableTools.length > 0) {
           setTools(availableTools);
         } else if (retryCount < maxRetries) {
@@ -123,7 +124,7 @@ export function Spotlight() {
         } else {
           console.error("Failed to fetch tools");
         }
-        
+
         // Retry with exponential backoff if we haven't exceeded max retries
         if (retryCount < maxRetries) {
           const nextDelay = Math.min(delay * 2, maxDelay);
@@ -133,9 +134,9 @@ export function Spotlight() {
         }
       }
     };
-    
+
     checkTools();
-    
+
     const storedApiKey = localStorage.getItem("gemini_api_key");
     if (storedApiKey) {
       setApiKey(storedApiKey);
@@ -176,26 +177,26 @@ export function Spotlight() {
     let evaluatedMathResult: string | null = null;
     let isMath = false;
     try {
-        if (/[0-9]/.test(query) && /[\+\-\*\/]/.test(query)) {
-            const math = await import('mathjs');
-            evaluatedMathResult = math.evaluate(query).toString();
-            isMath = true;
-        }
+      if (/[0-9]/.test(query) && /[\+\-\*\/]/.test(query)) {
+        const math = await import('mathjs');
+        evaluatedMathResult = math.evaluate(query).toString();
+        isMath = true;
+      }
     } catch (error) {
-        // Not a valid math expression
+      // Not a valid math expression
     }
 
     if (isMath && evaluatedMathResult) {
-        setResults([{ type: 'math', content: evaluatedMathResult }]);
-        setQuery("");
-        setMathResult(null); // Clear the debounced result
-        return;
+      setResults([{ type: 'math', content: evaluatedMathResult }]);
+      setQuery("");
+      setMathResult(null); // Clear the debounced result
+      return;
     }
 
     setLoading(true);
     setStatus("Thinking...");
     setResults([]);
-    
+
     const currentHistory: HistoryItem[] = [...history, { role: "user", parts: [{ text: query }] }];
     setHistory(currentHistory);
 
@@ -248,16 +249,16 @@ export function Spotlight() {
       } else if (agentResponse.type === "tool_call") {
         const toolNames = agentResponse.tool_calls.map((tc: any) => tc.name).join(', ');
         setStatus(`Calling tools: ${toolNames}`);
-        
+
         const toolResults = await Promise.all(agentResponse.tool_calls.map(async (toolCall: any) => {
           try {
             // Dynamically determine the server name based on the tool
             const serverName = getServerNameForTool(toolCall.name, tools);
-            
+
             if (process.env.NODE_ENV === 'development') {
               console.log(`Calling tool ${toolCall.name} on server ${serverName}`);
             }
-            
+
             const result = await invoke("call_tool", {
               serverName,
               toolName: toolCall.name,
@@ -278,7 +279,7 @@ export function Spotlight() {
         const functionResponseParts = toolResults.map(tr => ({
           functionResponse: { name: tr.toolCall.name, response: tr.result }
         }));
-        
+
         const newHistory: HistoryItem[] = [
           ...currentHistory,
           { role: "model", parts: agentResponse.tool_calls.map((tc: any) => ({ functionCall: tc })) },
@@ -287,33 +288,33 @@ export function Spotlight() {
         setHistory(newHistory);
 
         // Display file search results immediately
-        const fileSearchResults = toolResults.flatMap(tr => 
-            tr.result && Array.isArray(tr.result) ? tr.result : []
+        const fileSearchResults = toolResults.flatMap(tr =>
+          tr.result && Array.isArray(tr.result) ? tr.result : []
         );
-        
+
         if (fileSearchResults.length > 0) {
-            setResults(fileSearchResults.map((item: any) => ({ type: 'file', content: item })));
+          setResults(fileSearchResults.map((item: any) => ({ type: 'file', content: item })));
         }
 
 
         // Send results back to the agent for a summary
         setStatus(`Summarizing results from: ${toolNames}`);
         const secondRes = await fetch("/api/agent", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              query: "Summarize the results. If they are files, just say you've found some files.",
-              tools: geminiTools,
-              history: newHistory,
-              apiKey,
-            }),
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: "Summarize the results. If they are files, just say you've found some files.",
+            tools: geminiTools,
+            history: newHistory,
+            apiKey,
+          }),
         });
 
         const finalAgentResponse = await secondRes.json();
         if (finalAgentResponse.type === 'text') {
-            // Prepend the summary to the results
-            setResults(prev => [{ type: 'text', content: finalAgentResponse.response }, ...prev]);
-            setHistory(prev => [...prev, { role: "model", parts: [{ text: finalAgentResponse.response }] }]);
+          // Prepend the summary to the results
+          setResults(prev => [{ type: 'text', content: finalAgentResponse.response }, ...prev]);
+          setHistory(prev => [...prev, { role: "model", parts: [{ text: finalAgentResponse.response }] }]);
         }
       }
     } catch (error) {
@@ -342,38 +343,25 @@ export function Spotlight() {
   return (
     <div className="fixed inset-0 backdrop-blur-sm flex items-start justify-center pt-[20vh] z-50 font-sans">
       <div className="w-[700px] mx-4">
-        <div className="bg-white/90 backdrop-blur-xl rounded-2xl shadow-2xl border border-white/20 flex flex-col max-h-[70vh]">
+        <div className="bg-black/80 backdrop-blur-2xl rounded-2xl shadow-2xl border border-white/10 flex flex-col max-h-[70vh]">
           <form onSubmit={handleSubmit} className="flex-shrink-0">
-            
+
             <div className="flex items-center px-5 py-4">
               <Search className="w-6 h-6 text-gray-400 mr-4" />
-              {/* <input
-                ref={inputRef}
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="Agentic Spotlight"
-                className="flex-1 text-2xl text-gray-800 placeholder-gray-400 bg-transparent border-none outline-none"
-                disabled={loading}
-              /> */}
               <input
                 ref={inputRef}
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Agentic Spotlight"
-                className="flex-1 text-2xl text-gray-800 placeholder-gray-400 bg-transparent border-none outline-none"
+                placeholder="Hi Abhishek, what can I help you with?"
+                className="flex-1 text-2xl text-foreground placeholder-gray-400 bg-transparent border-none rounded-md outline-none"
                 disabled={loading}
                 onFocus={() => setIsFocused(true)}
                 onBlur={() => {
                   setTimeout(() => setIsFocused(false), 150);
                 }}
               />
-              <button type="button" onClick={() => setShowSettings(!showSettings)} className="p-2 rounded-full hover:bg-gray-200">
-                <Settings className="w-5 h-5 text-gray-500" />
-              </button>
               {loading && (
                 <div className="ml-4">
                   <div className="animate-spin rounded-full h-5 w-5 border-2 border-gray-400 border-t-gray-700"></div>
@@ -382,95 +370,70 @@ export function Spotlight() {
             </div>
           </form>
           <AnimatePresence>
-              {isFocused && query.length === 0 && (
-                <motion.div
-                  initial={{ opacity: 0, y: -12, scale: 0.98 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: -12 }}
-                  transition={{ duration: 0.22, ease: "easeOut" }}
-                  className="mt-4 rounded-2xl bg-white/90 backdrop-blur-xl border border-white/20 shadow-xl p-6"
-                >
-                  <div className="grid grid-cols-2 gap-8">
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-4">
-                        Suggested Actions
-                      </h3>
-                      {actions.map((action, index) => (
-                        <motion.button
-                          key={index}
-                          whileHover={{ x: 4, backgroundColor: "#F5F5F5" }}
-                          whileTap={{ scale: 0.98 }}
-                          className="flex items-center gap-3 rounded-xl p-3 w-full"
-                        >
-                          <action.icon className="w-5 h-5 text-gray-500" />
-                          <span className="text-sm">{action.title}</span>
-                        </motion.button>
-                      ))}
-                    </div>
-
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-4">
-                        Suggested Agents
-                      </h3>
-                      {agents.map((agent, index) => (
-                        <motion.button
-                          key={index}
-                          whileHover={{ x: 4, backgroundColor: "#F5F5F5" }}
-                          whileTap={{ scale: 0.98 }}
-                          className="flex items-center gap-3 rounded-xl p-3 w-full"
-                        >
-                          <agent.icon className="w-5 h-5 text-gray-500" />
-                          <span className="text-sm">{agent.title}</span>
-                        </motion.button>
-                      ))}
-                    </div>
+            {isFocused && query.length > 0 && (
+              <motion.div
+                initial={{ opacity: 0, y: -12, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -12 }}
+                transition={{ duration: 0.22, ease: "easeOut" }}
+                className="m-4 rounded-2xl bg-foreground/10 backdrop-blur-xl border border-white/20 shadow-xl p-6"
+              >
+                <div className="grid grid-cols-2 gap-8">
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-4">
+                      Suggested Actions
+                    </h3>
+                    {actions.map((action, index) => (
+                      <motion.button
+                        key={index}
+                        whileHover={{ x: 4, backgroundColor: "#F5F5F5" }}
+                        whileTap={{ scale: 0.98 }}
+                        className="flex items-center gap-3 text-foreground rounded-xl p-3 w-full"
+                      >
+                        <action.icon className="w-5 h-5 text-gray-500" />
+                        <span className="text-sm">{action.title}</span>
+                      </motion.button>
+                    ))}
                   </div>
-                  
-                </motion.div>
-              )}
-            </AnimatePresence>
-          {showSettings && (
-            <div className="px-5 py-4 border-t border-gray-200/80">
-              <div className="flex items-center">
-                <KeyRound className="w-5 h-5 text-gray-500 mr-3" />
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="Enter your Gemini API Key"
-                  className="flex-1 text-base text-gray-800 placeholder-gray-400 bg-gray-100 rounded-md px-3 py-2 border-none outline-none"
-                />
-                <button onClick={handleSaveApiKey} className="ml-3 px-4 py-2 bg-blue-500 text-white rounded-md hover:bg-blue-600">
-                  Save
-                </button>
-              </div>
-            </div>
-          )}
 
-          <div className="overflow-y-auto flex-grow border-t border-gray-200/80">
-            {mathResult && results.length === 0 ? (
-              <div className="py-2">
-                {renderResultItem({ type: 'math', content: mathResult }, 0)}
-              </div>
-            ) : results.length > 0 ? (
-              <div className="py-2">
-                {results.map(renderResultItem)}
-              </div>
-            ) : (
-              <div className="text-center py-12 text-gray-500">
-                <p>{status}</p>
-                <p className="text-sm mt-2">Tools available: {tools.length}</p>
-              </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-4">
+                      Suggested Agents
+                    </h3>
+                    {agents.map((agent, index) => (
+                      <motion.button
+                        key={index}
+                        whileTap={{ scale: 0.98 }}
+                        className="flex items-center gap-3 rounded-xl p-3 w-full"
+                      >
+                        <agent.icon className="w-5 h-5 text-gray-500" />
+                        <span className="text-sm text-foreground">{agent.title}</span>
+                      </motion.button>
+                    ))}
+                  </div>
+                </div>
+
+              </motion.div>
             )}
-          </div>
+          </AnimatePresence>
+
+          <motion.div
+            initial={{ opacity: 0, y: -12, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -12 }}
+            transition={{ duration: 0.22, ease: "easeOut" }}
+          >
+            {query.length === 0 && <ConversationHistory sessions={[]} />}
+          </motion.div>
+
         </div>
-        
-        <div className="mt-4 text-center">
+
+        {/* <div className="mt-4 text-center">
           <p className="text-sm text-white/70">
-            Press <kbd className="px-2 py-1 text-xs font-sans bg-white/20 rounded-md border border-white/30">⌘</kbd> + 
+            Press <kbd className="px-2 py-1 text-xs font-sans bg-white/20 rounded-md border border-white/30">⌘</kbd> +
             <kbd className="px-2 py-1 text-xs font-sans bg-white/20 rounded-md border border-white/30 ml-1">`</kbd> to toggle
           </p>
-        </div>
+        </div> */}
       </div>
     </div>
   );
