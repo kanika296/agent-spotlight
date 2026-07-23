@@ -8,10 +8,12 @@ import {
     Brain,
     BookOpen,
     CheckCircle2,
+    Cloud,
     FileText,
     Github,
     Loader2,
     Maximize2,
+    MessageSquare,
     Minimize2,
     Search,
     Shield,
@@ -20,6 +22,7 @@ import {
     Terminal,
     TestTube,
     Ticket,
+    Users,
     Wand2,
     Zap,
 } from "lucide-react";
@@ -143,6 +146,46 @@ const MOCK_AGENTS: SuggestionItem[] = [
     { title: "Security Agent", category: "Agent" },
     { title: "Documentation Agent", category: "Agent" },
     { title: "Architecture Agent", category: "Agent" },
+];
+
+interface LocalAgent {
+    name: string;
+    description: string;
+    icon: typeof Ticket;
+    accentClass: string;
+}
+
+const LOCAL_AGENTS: LocalAgent[] = [
+    {
+        name: "Jira Agent",
+        description: "Creates and updates Jira issues to track work and incidents.",
+        icon: Ticket,
+        accentClass: "text-[#2684ff] bg-[rgba(38,132,255,0.14)]",
+    },
+    {
+        name: "Teams Agent",
+        description: "Sends updates and notifications to Microsoft Teams channels.",
+        icon: MessageSquare,
+        accentClass: "text-[#6264a7] bg-[rgba(98,100,167,0.14)]",
+    },
+    {
+        name: "OpenShift Agent",
+        description: "Manages deployments, pods, and rollouts on OpenShift clusters.",
+        icon: Cloud,
+        accentClass: "text-[#ee0000] bg-[rgba(238,0,0,0.14)]",
+    },
+    {
+        name: "GitHub Agent",
+        description: "Opens pull requests and manages repository changes.",
+        icon: Github,
+        accentClass: "text-[color:var(--foreground)] bg-white/10",
+    },
+    {
+        name: "Slack Agent",
+        description: "Posts messages and alerts to Slack channels.",
+        icon: Slack,
+        accentClass: "text-[#36c5ab] bg-[rgba(54,197,171,0.14)]",
+    },
 ];
 
 const makePastIso = (hoursAgo: number) => {
@@ -326,6 +369,7 @@ export function Spotlight() {
     const [stepStatuses, setStepStatuses] = useState<StepStatus[]>([]);
     const [executionSummary, setExecutionSummary] = useState<ExecutionSummary | null>(null);
     const [nextPromptInput, setNextPromptInput] = useState("");
+    const [showLocalAgents, setShowLocalAgents] = useState(false);
 
     const spotlightInputRef = useRef<HTMLInputElement>(null);
     const thoughtTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -361,7 +405,25 @@ export function Spotlight() {
     useEffect(() => {
         if (stage === "idle") {
             spotlightInputRef.current?.focus();
+        } else {
+            setShowLocalAgents(false);
         }
+    }, [stage]);
+
+    useEffect(() => {
+        if (stage !== "idle") {
+            return;
+        }
+
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "a") {
+                event.preventDefault();
+                setShowLocalAgents((current) => !current);
+            }
+        };
+
+        window.addEventListener("keydown", handleKeyDown);
+        return () => window.removeEventListener("keydown", handleKeyDown);
     }, [stage]);
 
     useEffect(() => {
@@ -479,36 +541,36 @@ export function Spotlight() {
 
     const revealThoughts = (thoughtCount: number, requestId: number): Promise<void> => {
         return new Promise((resolve) => {
-        if (thoughtTimerRef.current) {
-            clearInterval(thoughtTimerRef.current);
-        }
+            if (thoughtTimerRef.current) {
+                clearInterval(thoughtTimerRef.current);
+            }
 
-        if (thoughtCount === 0) {
-                resolve();
-                return;
-        }
-
-        let revealed = 0;
-        thoughtTimerRef.current = setInterval(() => {
-            if (requestId !== requestRunRef.current) {
-                if (thoughtTimerRef.current) {
-                    clearInterval(thoughtTimerRef.current);
-                    thoughtTimerRef.current = null;
-                }
+            if (thoughtCount === 0) {
                 resolve();
                 return;
             }
 
-            revealed += 1;
-            setVisibleThoughtCount(revealed);
-
-            if (revealed >= thoughtCount) {
-                if (thoughtTimerRef.current) {
-                    clearInterval(thoughtTimerRef.current);
-                    thoughtTimerRef.current = null;
+            let revealed = 0;
+            thoughtTimerRef.current = setInterval(() => {
+                if (requestId !== requestRunRef.current) {
+                    if (thoughtTimerRef.current) {
+                        clearInterval(thoughtTimerRef.current);
+                        thoughtTimerRef.current = null;
+                    }
+                    resolve();
+                    return;
                 }
+
+                revealed += 1;
+                setVisibleThoughtCount(revealed);
+
+                if (revealed >= thoughtCount) {
+                    if (thoughtTimerRef.current) {
+                        clearInterval(thoughtTimerRef.current);
+                        thoughtTimerRef.current = null;
+                    }
                     setTimeout(() => resolve(), THOUGHT_REVEAL_SETTLE_MS);
-            }
+                }
             }, THOUGHT_REVEAL_INTERVAL_MS);
         });
     };
@@ -832,18 +894,22 @@ export function Spotlight() {
             <div className={`panel w-full overflow-hidden rounded-[2rem] transition-all duration-300 ${spotlightContainerClass}`}>
                 <div className="border-b border-white/10 px-5 py-5 sm:px-7">
                     <div className="mb-3 flex items-center gap-2">
-                        <span className="surface-pill">
-                            <Sparkles className="h-3.5 w-3.5" />
-                            Agent Spotlight
-                        </span>
                         <span className="surface-pill">{stageLabel}</span>
+                        <button
+                            type="button"
+                            onClick={() => setShowLocalAgents((current) => !current)}
+                            className={`surface-pill hover:border-[rgba(118,211,255,0.35)] hover:bg-[rgba(118,211,255,0.1)] ${showLocalAgents ? "border-[rgba(118,211,255,0.35)] bg-[rgba(118,211,255,0.1)]" : ""}`}
+                            title="Show local agents (Ctrl+A)"
+                        >
+                            <Users className="h-3.5 w-3.5" />
+                            Agents
+                        </button>
                         <button
                             type="button"
                             onClick={() => setIsMaximized((current) => !current)}
                             className="surface-pill hover:border-[rgba(118,211,255,0.35)] hover:bg-[rgba(118,211,255,0.1)]"
                         >
                             {isMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                            {isMaximized ? "Compact" : "Max"}
                         </button>
                     </div>
 
@@ -866,13 +932,41 @@ export function Spotlight() {
                 <div className="px-5 py-5 sm:px-7">
                     {stage === "idle" && (
                         !shouldShowSuggestions ? (
-                            <div className={`surface-card rounded-[1.4rem] p-4 sm:p-5 ${spotlightBodyHeightClass}`}>
-                                <ConversationHistory
-                                    sessions={visibleConversationHistory}
-                                    compact
-                                    listHeightClassName={historyListHeightClass}
-                                />
-                            </div>
+                            showLocalAgents ? (
+                                <div className={`surface-card custom-scrollbar overflow-y-auto rounded-[1.4rem] p-4 sm:p-5 ${spotlightBodyHeightClass}`}>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h2 className="text-sm font-semibold text-[color:var(--foreground)]">Local agents</h2>
+                                        <span className="surface-pill">{LOCAL_AGENTS.length} available</span>
+                                    </div>
+                                    <div className="mt-4 grid gap-2">
+                                        {LOCAL_AGENTS.map((agent) => {
+                                            const AgentIcon = agent.icon;
+                                            return (
+                                                <div
+                                                    key={agent.name}
+                                                    className="surface-row flex items-start gap-3 rounded-xl px-3 py-2.5 text-left text-sm text-[color:var(--foreground)]"
+                                                >
+                                                    <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${agent.accentClass}`}>
+                                                        <AgentIcon className="h-4 w-4" />
+                                                    </span>
+                                                    <div className="min-w-0">
+                                                        <p className="font-medium leading-5">{agent.name}</p>
+                                                        <p className="mt-0.5 text-xs leading-5 text-[color:var(--muted-foreground)]">{agent.description}</p>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className={`surface-card rounded-[1.4rem] p-4 sm:p-5 ${spotlightBodyHeightClass}`}>
+                                    <ConversationHistory
+                                        sessions={visibleConversationHistory}
+                                        compact
+                                        listHeightClassName={historyListHeightClass}
+                                    />
+                                </div>
+                            )
                         ) : (
                             <div className={`surface-card rounded-[1.4rem] p-4 sm:p-5 ${spotlightBodyHeightClass}`}>
                                 <div className="flex items-center justify-between gap-2">
