@@ -7,6 +7,7 @@ import {
     Bot,
     Brain,
     BookOpen,
+    Camera,
     CheckCircle2,
     Cloud,
     FileText,
@@ -131,6 +132,22 @@ const TOOL_META: Record<PlanTool, { label: string; icon: typeof Ticket; accentCl
 
 const HISTORY_STORAGE_KEY = "agent-spotlight-history";
 const HISTORY_LIMIT = 20;
+
+// Phrases that suggest the user wants the agent to look at the current screen
+// contents before acting (e.g. "capture the screen and solve the problem shown").
+const SCREENSHOT_TRIGGER_PATTERNS: RegExp[] = [
+    /capture (the |my )?screen/i,
+    /take a screenshot/i,
+    /screenshot (of|this|the)/i,
+    /what('?s| is) on( my)? screen/i,
+    /(solve|fix|debug) .*(shown|on( the| my)? screen)/i,
+    /problem on (the|my) screen/i,
+    /error on (the|my) screen/i,
+    /(look at|check|see) (my|the) screen/i,
+];
+
+const containsScreenshotTrigger = (text: string) =>
+    SCREENSHOT_TRIGGER_PATTERNS.some((pattern) => pattern.test(text));
 
 const MOCK_ACTIONS: SuggestionItem[] = [
     { title: "Explain this error", category: "Action" },
@@ -369,6 +386,8 @@ export function Spotlight() {
     const [stepStatuses, setStepStatuses] = useState<StepStatus[]>([]);
     const [executionSummary, setExecutionSummary] = useState<ExecutionSummary | null>(null);
     const [nextPromptInput, setNextPromptInput] = useState("");
+    const [awaitingCaptureConfirm, setAwaitingCaptureConfirm] = useState<string | null>(null);
+    const [isSnapshotPreviewOpen, setIsSnapshotPreviewOpen] = useState(false);
     const [showLocalAgents, setShowLocalAgents] = useState(false);
 
     const spotlightInputRef = useRef<HTMLInputElement>(null);
@@ -499,6 +518,8 @@ export function Spotlight() {
         setStepStatuses([]);
         setExecutionSummary(null);
         setNextPromptInput("");
+        setAwaitingCaptureConfirm(null);
+        setIsSnapshotPreviewOpen(false);
         if (thoughtTimerRef.current) {
             clearInterval(thoughtTimerRef.current);
             thoughtTimerRef.current = null;
@@ -649,7 +670,14 @@ export function Spotlight() {
         event.preventDefault();
 
         const prompt = spotlightInput.trim();
-        if (!prompt || stage === "thinking" || stage === "executing") {
+        if (!prompt || stage === "thinking" || stage === "executing" || awaitingCaptureConfirm) {
+            return;
+        }
+
+        if (containsScreenshotTrigger(prompt)) {
+            setSpotlightInput("");
+            setCaptureError(null);
+            setAwaitingCaptureConfirm(prompt);
             return;
         }
 
@@ -666,6 +694,69 @@ export function Spotlight() {
         setCaptureError(null);
         setExecutionSummary(null);
         await runPlanRequest(prompt);
+    };
+
+    const handleConfirmScreenCapture = async () => {
+        const query = awaitingCaptureConfirm;
+        if (!query || isCapturing) {
+            return;
+        }
+
+        setIsCapturing(true);
+        setCaptureError(null);
+
+        try {
+            const result = await invoke<{ dataUrl: string; label: string }>("capture_full_screen");
+
+            setAwaitingCaptureConfirm(null);
+            setLastQuery(query);
+            setPlan(null);
+            setRevisionInput("");
+            setSelectedAgents([]);
+            setContextRequest(null);
+            setContextQuestions([]);
+            setContextAnswers([]);
+            setSnapshotDataUrl(result.dataUrl);
+            setSnapshotName(`Full screen (${result.label})`);
+            setExecutionSummary(null);
+            await runPlanRequest(query, { snapshotDataUrl: result.dataUrl });
+        } catch (error) {
+            setCaptureError(error instanceof Error ? error.message : "Failed to capture the screen");
+        } finally {
+            setIsCapturing(false);
+        }
+    };
+
+    const handleSkipScreenCapture = async () => {
+        const query = awaitingCaptureConfirm;
+        if (!query) {
+            return;
+        }
+
+        setAwaitingCaptureConfirm(null);
+        setLastQuery(query);
+        setPlan(null);
+        setRevisionInput("");
+        setSelectedAgents([]);
+        setContextRequest(null);
+        setContextQuestions([]);
+        setContextAnswers([]);
+        setSnapshotDataUrl(null);
+        setSnapshotName(null);
+        setCaptureError(null);
+        setExecutionSummary(null);
+        await runPlanRequest(query);
+    };
+
+    const handleCancelScreenCapture = () => {
+        setAwaitingCaptureConfirm(null);
+        setCaptureError(null);
+    };
+
+    const handleClearSnapshot = () => {
+        setSnapshotDataUrl(null);
+        setSnapshotName(null);
+        setIsSnapshotPreviewOpen(false);
     };
 
     const handleRetryPlan = async () => {
@@ -895,6 +986,22 @@ export function Spotlight() {
                 <div className="border-b border-white/10 px-5 py-5 sm:px-7">
                     <div className="mb-3 flex items-center gap-2">
                         <span className="surface-pill">{stageLabel}</span>
+                        {snapshotDataUrl && (
+                            <button
+                                type="button"
+                                onClick={() => setIsSnapshotPreviewOpen(true)}
+                                className="surface-pill items-center gap-2 pl-1.5 hover:border-[rgba(118,211,255,0.35)] hover:bg-[rgba(118,211,255,0.1)]"
+                                title="View captured screenshot"
+                            >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                    src={snapshotDataUrl}
+                                    alt="Captured screenshot thumbnail"
+                                    className="h-4.5 w-4.5 rounded object-cover"
+                                />
+                                {snapshotName ?? "Screenshot attached"}
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={() => setShowLocalAgents((current) => !current)}
@@ -922,7 +1029,7 @@ export function Spotlight() {
                                 onChange={(event) => setSpotlightInput(event.target.value)}
                                 placeholder="Ask the agent to investigate, explain, or act..."
                                 className="min-w-0 flex-1 bg-transparent text-sm text-[color:var(--foreground)] outline-none placeholder:text-[color:var(--muted-foreground)] sm:text-base"
-                                disabled={stage === "thinking" || stage === "executing" || isCapturing}
+                                disabled={stage === "thinking" || stage === "executing" || isCapturing || !!awaitingCaptureConfirm}
                             />
                             <span className="surface-pill">Enter</span>
                         </div>
@@ -930,7 +1037,60 @@ export function Spotlight() {
                 </div>
 
                 <div className="px-5 py-5 sm:px-7">
-                    {stage === "idle" && (
+                    {awaitingCaptureConfirm && (
+                        <div className={`surface-card rounded-[1.4rem] p-5 sm:p-6 ${spotlightBodyHeightClass}`}>
+                            <div className="flex items-start gap-3">
+                                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-[rgba(118,211,255,0.35)] bg-[rgba(118,211,255,0.12)] text-[#76d3ff]">
+                                    <Camera className="h-5 w-5" />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                    <p className="text-sm font-semibold text-[color:var(--foreground)]">Capture your screen for context?</p>
+                                    <p className="mt-1 text-xs leading-5 text-[color:var(--muted-foreground)]">
+                                        It looks like this needs to see what&apos;s currently on your screen. Agent Spotlight will hide itself,
+                                        take a screenshot, then reopen automatically with the image attached.
+                                    </p>
+                                    <div className="mt-3 rounded-xl border border-white/10 bg-[rgba(8,15,26,0.45)] px-3 py-2 text-xs text-[color:var(--muted-foreground)]">
+                                        &ldquo;{awaitingCaptureConfirm}&rdquo;
+                                    </div>
+                                    {captureError && (
+                                        <div className="mt-3 flex items-start gap-2 rounded-xl border border-[rgba(248,113,113,0.3)] bg-[rgba(248,113,113,0.08)] px-3 py-2 text-xs text-[rgb(254,202,202)]">
+                                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                            <span>{captureError}</span>
+                                        </div>
+                                    )}
+                                    <div className="mt-4 flex flex-wrap gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={handleConfirmScreenCapture}
+                                            disabled={isCapturing}
+                                            className="surface-button inline-flex items-center gap-2"
+                                        >
+                                            {isCapturing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Camera className="h-3.5 w-3.5" />}
+                                            {isCapturing ? "Capturing..." : "Capture screen"}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleSkipScreenCapture}
+                                            disabled={isCapturing}
+                                            className="surface-pill hover:border-white/20"
+                                        >
+                                            Continue without screenshot
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleCancelScreenCapture}
+                                            disabled={isCapturing}
+                                            className="surface-pill hover:border-white/20"
+                                        >
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {!awaitingCaptureConfirm && stage === "idle" && (
                         !shouldShowSuggestions ? (
                             showLocalAgents ? (
                                 <div className={`surface-card custom-scrollbar overflow-y-auto rounded-[1.4rem] p-4 sm:p-5 ${spotlightBodyHeightClass}`}>
@@ -1109,10 +1269,25 @@ export function Spotlight() {
                                     </div>
                                 )}
 
-                                {snapshotName && (
-                                    <div className="rounded-xl border border-white/10 bg-[rgba(8,15,26,0.4)] px-4 py-3 text-sm text-[color:var(--muted-foreground)]">
-                                        Latest capture source: <span className="text-[color:var(--foreground)]">{snapshotName}</span>
-                                    </div>
+                                {snapshotDataUrl && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setIsSnapshotPreviewOpen(true)}
+                                        className="group block w-full overflow-hidden rounded-xl border border-white/10 bg-[rgba(8,15,26,0.4)] text-left"
+                                    >
+                                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                                        <img
+                                            src={snapshotDataUrl}
+                                            alt="Captured screenshot preview"
+                                            className="max-h-56 w-full object-contain transition-opacity group-hover:opacity-90"
+                                        />
+                                        <div className="flex items-center justify-between gap-2 border-t border-white/10 px-4 py-2 text-xs text-[color:var(--muted-foreground)]">
+                                            <span>
+                                                Latest capture source: <span className="text-[color:var(--foreground)]">{snapshotName}</span>
+                                            </span>
+                                            <span className="text-[#76d3ff]">View full size</span>
+                                        </div>
+                                    </button>
                                 )}
 
                                 {captureError && (
@@ -1441,6 +1616,46 @@ export function Spotlight() {
                     )}
                 </div>
             </div>
+
+            {isSnapshotPreviewOpen && snapshotDataUrl && (
+                <div
+                    className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 px-6 py-10"
+                    onClick={() => setIsSnapshotPreviewOpen(false)}
+                >
+                    <div
+                        className="relative max-h-full max-w-4xl overflow-hidden rounded-2xl border border-white/10 bg-[rgba(8,15,26,0.9)] shadow-2xl"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+                            <p className="text-sm font-medium text-[color:var(--foreground)]">
+                                {snapshotName ?? "Captured screenshot"}
+                            </p>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={handleClearSnapshot}
+                                    className="surface-pill hover:border-[rgba(248,113,113,0.35)] hover:bg-[rgba(248,113,113,0.1)]"
+                                >
+                                    Remove
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setIsSnapshotPreviewOpen(false)}
+                                    className="surface-pill hover:border-white/20"
+                                >
+                                    Close
+                                </button>
+                            </div>
+                        </div>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                            src={snapshotDataUrl}
+                            alt="Captured screenshot"
+                            className="max-h-[75vh] w-full object-contain"
+                        />
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

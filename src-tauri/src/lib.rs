@@ -187,6 +187,75 @@ fn capture_screen_area_linux(_output_path: &Path) -> Result<String, String> {
     Err("Native screen-area capture is currently implemented only for Linux in this build".to_string())
 }
 
+#[cfg(target_os = "macos")]
+fn capture_full_screen_macos(output_path: &Path) -> Result<String, String> {
+    let output_str = output_path
+        .to_str()
+        .ok_or_else(|| "Capture path is not valid UTF-8".to_string())?;
+
+    // -x: no camera sound / no UI. Captures the whole screen (all displays).
+    let status = Command::new("/usr/sbin/screencapture")
+        .args(["-x", output_str])
+        .status()
+        .map_err(|error| format!("Failed to launch screencapture: {}", error))?;
+
+    if !status.success() {
+        return Err("screencapture exited before producing an image".to_string());
+    }
+
+    if !output_path.exists() {
+        return Err("screencapture did not produce a capture image".to_string());
+    }
+
+    Ok("screencapture".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn capture_full_screen_linux(output_path: &Path) -> Result<String, String> {
+    let output_str = output_path
+        .to_str()
+        .ok_or_else(|| "Capture path is not valid UTF-8".to_string())?;
+
+    let attempts = [
+        ("gnome-screenshot", vec!["-f", output_str], "GNOME Screenshot"),
+        ("spectacle", vec!["-b", "-n", "-o", output_str], "Spectacle"),
+        ("scrot", vec![output_str], "scrot"),
+        ("maim", vec![output_str], "maim"),
+    ];
+
+    for (program, args, label) in attempts {
+        match run_capture_command(program, &args, output_path) {
+            Ok(true) => return Ok(label.to_string()),
+            Ok(false) => continue,
+            Err(error) => {
+                if output_path.exists() {
+                    let _ = fs::remove_file(output_path);
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    Err("No supported Linux capture tool is installed. Install gnome-screenshot, spectacle, scrot, or maim.".to_string())
+}
+
+fn capture_full_screen_platform(output_path: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return capture_full_screen_macos(output_path);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        return capture_full_screen_linux(output_path);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        return Err("Full-screen capture is not implemented for this platform yet".to_string());
+    }
+}
+
 // --- Tauri Commands ---
 
 #[tauri::command]
@@ -263,6 +332,276 @@ fn capture_screen_area(app_handle: tauri::AppHandle) -> Result<ScreenCaptureResu
     let _ = fs::remove_file(&output_path);
 
     Ok(ScreenCaptureResult { data_url, label })
+}
+
+// On macOS we don't need to hide/show the app window at all: CGWindowListCreateImage
+// can composite only the on-screen windows *below* a given window, which lets us
+// capture exactly what's behind Agent Spotlight without ever touching its
+// visibility. This sidesteps the hide/show race entirely (no Accessibility
+// permission needed either - only Screen Recording, the same permission
+// `screencapture` already requires).
+#[cfg(target_os = "macos")]
+mod cg_window_capture {
+    use super::{png_to_data_url, temp_capture_path, ScreenCaptureResult};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_void, CString};
+    use std::fs;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    type CGWindowId = u32;
+    type CGImageRef = *mut c_void;
+    type CfStringRef = *mut c_void;
+    type CfUrlRef = *mut c_void;
+    type CfDictionaryRef = *mut c_void;
+    type CgImageDestinationRef = *mut c_void;
+
+    // See CGWindow.h: kCGWindowListOptionOnScreenBelowWindow = (1 << 2).
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_BELOW_WINDOW: u32 = 1 << 2;
+    // See CGWindow.h: kCGWindowImageBestResolution = (1 << 3).
+    const K_CG_WINDOW_IMAGE_BEST_RESOLUTION: u32 = 1 << 3;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_msgSend(receiver: *mut c_void, selector: *mut c_void) -> *mut c_void;
+        fn sel_registerName(name: *const i8) -> *mut c_void;
+    }
+
+    extern "C" {
+        fn CGWindowListCreateImage(
+            screen_bounds: CGRect,
+            list_option: u32,
+            window_id: CGWindowId,
+            image_option: u32,
+        ) -> CGImageRef;
+
+        static CGRectInfinite: CGRect;
+
+        fn CGImageRelease(image: CGImageRef);
+        fn CFRelease(cf: *mut c_void);
+
+        fn CFStringCreateWithCString(
+            alloc: *mut c_void,
+            c_str: *const i8,
+            encoding: u32,
+        ) -> CfStringRef;
+
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *mut c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: bool,
+        ) -> CfUrlRef;
+
+        fn CGImageDestinationCreateWithURL(
+            url: CfUrlRef,
+            image_type: CfStringRef,
+            count: usize,
+            options: CfDictionaryRef,
+        ) -> CgImageDestinationRef;
+
+        fn CGImageDestinationAddImage(
+            destination: CgImageDestinationRef,
+            image: CGImageRef,
+            properties: CfDictionaryRef,
+        );
+
+        fn CGImageDestinationFinalize(destination: CgImageDestinationRef) -> bool;
+    }
+
+    // windowNumber() is a simple property getter; reading it directly (without
+    // hopping to the main thread) matches how other screenshot tooling reads it.
+    unsafe fn window_number_for_ns_view(ns_view: *mut c_void) -> Result<u32, String> {
+        let window_sel = sel_registerName(b"window\0".as_ptr() as *const i8);
+        let ns_window = objc_msgSend(ns_view, window_sel);
+        if ns_window.is_null() {
+            return Err("Could not resolve the native window from the webview".to_string());
+        }
+
+        let number_sel = sel_registerName(b"windowNumber\0".as_ptr() as *const i8);
+        // windowNumber returns NSInteger, not a pointer, so re-type objc_msgSend's
+        // signature for this call - it's the same underlying C function.
+        let typed_msg_send: extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void);
+        let number = typed_msg_send(ns_window, number_sel);
+
+        Ok(number as u32)
+    }
+
+    fn get_window_id(window: &tauri::WebviewWindow) -> Result<u32, String> {
+        let handle = window
+            .window_handle()
+            .map_err(|error| format!("Failed to get the native window handle: {}", error))?;
+
+        match handle.as_raw() {
+            RawWindowHandle::AppKit(appkit_handle) => {
+                let ns_view = appkit_handle.ns_view.as_ptr();
+                unsafe { window_number_for_ns_view(ns_view) }
+            }
+            _ => Err("Unexpected window handle type on macOS".to_string()),
+        }
+    }
+
+    pub fn capture_below_window(window: &tauri::WebviewWindow) -> Result<ScreenCaptureResult, String> {
+        let window_id = get_window_id(window)?;
+
+        let image = unsafe {
+            CGWindowListCreateImage(
+                CGRectInfinite,
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_BELOW_WINDOW,
+                window_id,
+                K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
+            )
+        };
+
+        if image.is_null() {
+            return Err(
+                "Failed to capture the screen. Make sure this app has Screen Recording permission in System Settings > Privacy & Security > Screen Recording."
+                    .to_string(),
+            );
+        }
+
+        let output_path = temp_capture_path();
+        let output_str = output_path
+            .to_str()
+            .ok_or_else(|| "Capture path is not valid UTF-8".to_string())?;
+
+        let finalized = unsafe {
+            let path_cstring = CString::new(output_str)
+                .map_err(|_| "Capture path contains an invalid null byte".to_string())?;
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null_mut(),
+                path_cstring.as_ptr() as *const u8,
+                path_cstring.as_bytes().len() as isize,
+                false,
+            );
+            if url.is_null() {
+                CGImageRelease(image);
+                return Err("Failed to create a destination URL for the capture".to_string());
+            }
+
+            let png_uti = CFStringCreateWithCString(
+                std::ptr::null_mut(),
+                b"public.png\0".as_ptr() as *const i8,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+
+            let destination = CGImageDestinationCreateWithURL(url, png_uti, 1, std::ptr::null_mut());
+            CFRelease(url);
+            CFRelease(png_uti);
+
+            if destination.is_null() {
+                CGImageRelease(image);
+                return Err("Failed to create an image destination for the capture".to_string());
+            }
+
+            CGImageDestinationAddImage(destination, image, std::ptr::null_mut());
+            let finalized = CGImageDestinationFinalize(destination);
+            CFRelease(destination);
+            CGImageRelease(image);
+            finalized
+        };
+
+        if !finalized {
+            return Err("Failed to write the captured image to disk".to_string());
+        }
+
+        let data_url = png_to_data_url(&output_path)?;
+        let _ = fs::remove_file(&output_path);
+
+        Ok(ScreenCaptureResult {
+            data_url,
+            label: "CGWindowListCreateImage".to_string(),
+        })
+    }
+}
+
+// The app's main show/hide feature already works reliably via the global
+// `CmdOrCtrl+\`` shortcut registered in `run()` below (see the
+// `tauri_plugin_global_shortcut` handler). Rather than hiding/showing the
+// window ourselves with custom logic, we simulate that exact keypress so a
+// screen capture hides/restores the app through the very same, already-proven
+// toggle path used everywhere else in the app. This is only used as a
+// fallback on non-macOS platforms - see `cg_window_capture` for macOS.
+#[cfg(target_os = "macos")]
+fn toggle_app_visibility() -> Result<(), String> {
+    // Key code 50 is the physical `/~ key on ANSI keyboards, the same key
+    // bound to the registered "CmdOrCtrl+`" global shortcut.
+    let script = r#"tell application "System Events" to key code 50 using {command down}"#;
+
+    let status = Command::new("osascript")
+        .args(["-e", script])
+        .status()
+        .map_err(|error| format!("Failed to launch osascript: {}", error))?;
+
+    if !status.success() {
+        return Err(
+            "Failed to simulate Cmd+` to hide/show the app. Grant this app Accessibility permission in System Settings > Privacy & Security > Accessibility, then try again."
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn toggle_app_visibility() -> Result<(), String> {
+    Err("Simulating the Cmd+` toggle is only implemented on macOS".to_string())
+}
+
+// On macOS, captures everything below the app window directly (no hide/show
+// needed at all). On other platforms, falls back to toggling the app out of
+// view via the same Cmd+` shortcut used by the main show/hide feature.
+#[tauri::command]
+fn capture_full_screen(app_handle: tauri::AppHandle) -> Result<ScreenCaptureResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let window = app_handle
+            .get_webview_window("main")
+            .ok_or_else(|| "Main window not found".to_string())?;
+        return cg_window_capture::capture_below_window(&window);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app_handle;
+        toggle_app_visibility()?;
+
+        // Give the toggle time to actually hide the window before capturing.
+        thread::sleep(Duration::from_millis(400));
+
+        let output_path = temp_capture_path();
+        let capture_result = capture_full_screen_platform(&output_path);
+
+        // Toggle again to bring the app back.
+        let _ = toggle_app_visibility();
+
+        let label = capture_result?;
+        let data_url = png_to_data_url(&output_path)?;
+        let _ = fs::remove_file(&output_path);
+
+        Ok(ScreenCaptureResult { data_url, label })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -539,7 +878,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::new())
-        .invoke_handler(tauri::generate_handler![list_tools, call_tool, capture_screen_area, simulate_capture_and_paste])
+        .invoke_handler(tauri::generate_handler![list_tools, call_tool, capture_screen_area, capture_full_screen, simulate_capture_and_paste])
         .setup(|app| {
             let window = app.get_webview_window("main").unwrap();
             #[cfg(target_os = "macos")]
